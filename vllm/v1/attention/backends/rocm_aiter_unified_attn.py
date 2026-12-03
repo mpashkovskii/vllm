@@ -235,6 +235,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         from vllm.platforms.rocm import on_gfx11
 
         self.unified_attention = unified_attention
+        # A sliding-window layer reads at most the window per decode row: the
+        # split adds a launch and gains nothing there.
+        self._split_decode = self.sliding_window[0] == -1
         # RDNA3 has no low precision MMA, preserve query precision
         self.supports_quant_query_input = not on_gfx11()
 
@@ -348,7 +351,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
-        nd = attn_metadata.num_decodes
+        nd = attn_metadata.num_decodes if self._split_decode else 0
         if nd and attn_metadata.causal:
             # Mixed batch: decodes (first nd requests) take the split-KV decode
             # launch, the prefill requests the 2D kernel.
