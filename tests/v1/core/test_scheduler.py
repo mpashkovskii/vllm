@@ -2075,6 +2075,124 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+def _run_to_decode(scheduler: Scheduler, requests: list[Request]) -> None:
+    """Prefill the requests in one step and sample one token each, so they
+    are running and decoding."""
+    for request in requests:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    for request in requests:
+        assert output.num_scheduled_tokens[request.request_id] == request.num_tokens
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id for request in requests],
+            sampled_token_ids=[[0] for _ in requests],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_long_prefill_threshold_gated_ignores_decodes(gated: bool):
+    """With the gate, decoding requests do not make a long prefill capped:
+    only another request that needs prefill does."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=400,
+        long_prefill_token_threshold_gated=gated,
+    )
+    decodes = create_requests(
+        num_requests=8, num_tokens=10, req_ids=[f"dec{i}" for i in range(8)]
+    )
+    _run_to_decode(scheduler, decodes)
+    long_req = create_requests(num_requests=1, num_tokens=2000, req_ids=["long"])[0]
+    scheduler.add_request(long_req)
+
+    output = scheduler.schedule()
+    for request in decodes:
+        assert output.num_scheduled_tokens[request.request_id] == 1
+    expected = 1024 - len(decodes) if gated else 400
+    assert output.num_scheduled_tokens[long_req.request_id] == expected
+    assert scheduler.step_long_prefill_token_threshold == (0 if gated else 400)
+
+
+def test_long_prefill_threshold_gated_applies_with_waiting_prefill():
+    """With the gate, two requests that need prefill are both capped, in the
+    waiting loop on admission and in the running loop on the next chunk."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=400,
+        long_prefill_token_threshold_gated=True,
+    )
+    decodes = create_requests(
+        num_requests=4, num_tokens=10, req_ids=[f"dec{i}" for i in range(4)]
+    )
+    _run_to_decode(scheduler, decodes)
+    long_reqs = create_requests(
+        num_requests=2, num_tokens=2000, req_ids=["long0", "long1"]
+    )
+    for request in long_reqs:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["long0"] == 400
+    assert output.num_scheduled_tokens["long1"] == 400
+    req_ids = [r.request_id for r in decodes + long_reqs]
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[0]] * len(decodes) + [[]] * len(long_reqs),
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    # Both are running prefill chunks now: still two requests need prefill.
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["long0"] == 400
+    assert output.num_scheduled_tokens["long1"] == 400
+
+
+def test_long_prefill_threshold_gated_running_chunk_with_new_arrival():
+    """With the gate, a running long prefill chunk is uncapped while it is the
+    only request that needs prefill, and capped once another prompt waits."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=400,
+        long_prefill_token_threshold_gated=True,
+    )
+    decode = create_requests(num_requests=1, num_tokens=10, req_ids=["dec"])[0]
+    _run_to_decode(scheduler, [decode])
+    long_req = create_requests(num_requests=1, num_tokens=4000, req_ids=["long"])[0]
+    scheduler.add_request(long_req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["long"] == 1023
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["dec", "long"],
+            sampled_token_ids=[[0], []],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert long_req.is_prefill_chunk
+
+    short_req = create_requests(num_requests=1, num_tokens=10, req_ids=["short"])[0]
+    scheduler.add_request(short_req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["dec"] == 1
+    assert output.num_scheduled_tokens["long"] == 400
+    assert output.num_scheduled_tokens["short"] == 10
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()

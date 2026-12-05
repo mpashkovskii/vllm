@@ -142,6 +142,13 @@ class Scheduler(SchedulerInterface):
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
+        self.gated_long_prefill_threshold = (
+            self.scheduler_config.long_prefill_token_threshold_gated
+        )
+        # The long prefill cap in effect for the current step (0: none).
+        self.step_long_prefill_token_threshold = (
+            self.scheduler_config.long_prefill_token_threshold
+        )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -628,7 +635,11 @@ class Scheduler(SchedulerInterface):
         # and re-aligns at the next boundary.
         if end < prefill_end:
             max_prefill_tokens = self.max_num_scheduled_tokens
-            long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
+            long_prefill_threshold = getattr(
+                self,
+                "step_long_prefill_token_threshold",
+                self.scheduler_config.long_prefill_token_threshold,
+            )
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
             aligned_end = end // block_size * block_size
@@ -777,12 +788,22 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
             else 0
         )
+        if long_prefill_token_threshold > 0 and self.gated_long_prefill_threshold:
+            # Decoding requests need a few tokens each and cannot be starved
+            # by a long prefill; only another request with prompt left to
+            # compute can. Cap only while more than one request needs prefill.
+            num_prefill_reqs = num_waiting + sum(
+                1 for r in self.running if r.is_prefill_chunk
+            )
+            if num_prefill_reqs <= 1:
+                long_prefill_token_threshold = 0
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
             # Floor the cap at a fair share of the input budget so it never
             # cuts a request below max_num_batched_tokens / num requests.
             long_prefill_token_threshold = max(
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
+        self.step_long_prefill_token_threshold = long_prefill_token_threshold
 
         # Local prefill cadence: hold prefill until the interval since the last
         # prefill-carrying step has elapsed, so decode runs in longer

@@ -101,6 +101,13 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
+    long_prefill_token_threshold_gated: bool = Field(default=False)
+    """Apply the long prefill token threshold only while more than one
+    request needs prefill: the waiting requests plus the running requests
+    with prompt tokens left to compute. Decoding requests do not count, so
+    a long prefill next to decodes alone gets the whole token budget. Only
+    applies when long_prefill_token_threshold is nonzero."""
+
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
     at the same time, or None for no limit. When the limit is reached, new
@@ -312,6 +319,7 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "long_prefill_token_threshold_gated",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
             "enable_chunked_prefill",
