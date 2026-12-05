@@ -699,7 +699,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
                 sliding_window=self.sliding_window,
-                page_size_padded=shared_page,
+                page_size_padded=(
+                    None if shared_page == sw_block_size * sw_per_token else shared_page
+                ),
             )
         else:
             return FullAttentionSpec(
