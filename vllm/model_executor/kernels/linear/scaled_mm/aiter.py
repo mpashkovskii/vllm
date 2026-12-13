@@ -16,6 +16,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -451,6 +452,19 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 rocm_aiter_ops.shuffle_weight(w.data, layout=(16, 16)),
             )
             layer.aiter_bpreshuffled = True
+
+    def input_quant_key(self) -> QuantKey | None:
+        """Dynamic group-128 activations can be quantized outside the kernel
+        for the CK block-scaled GEMM. The producer must write the scales
+        row-major, `(M, K // 128)` contiguous, as `self.quant_fp8` does here.
+        The Triton and B-preshuffle GEMMs keep quantizing their own input.
+
+        Does not call get_output_padding(): this kernel does not pad
+        activations."""
+        key = self.config.activation_quant_key
+        if key == kFp8Dynamic128Sym and not (self.use_triton or self.use_bpreshuffle):
+            return key
+        return None
 
     @classmethod
     def is_supported(cls, compute_capability=None):
