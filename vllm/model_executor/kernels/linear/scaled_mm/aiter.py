@@ -462,9 +462,13 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         Does not call get_output_padding(): this kernel does not pad
         activations."""
         key = self.config.activation_quant_key
-        if key == kFp8Dynamic128Sym and not (self.use_triton or self.use_bpreshuffle):
-            return key
-        return None
+        if key != kFp8Dynamic128Sym:
+            return None
+        if getattr(self, "use_triton", False) or getattr(
+            self, "use_bpreshuffle", False
+        ):
+            return None
+        return key
 
     @classmethod
     def is_supported(cls, compute_capability=None):
