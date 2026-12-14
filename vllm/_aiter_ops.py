@@ -4612,7 +4612,6 @@ class rocm_aiter_ops:
         return_lse: bool = False,
         out: torch.Tensor | None = None,
         sink_ptr: torch.Tensor | None = None,
-        cu_seqlens_k_padded: torch.Tensor | None = None,
     ):
         """Flash attention with variable length sequences.
 
@@ -4641,7 +4640,6 @@ class rocm_aiter_ops:
             return_lse=return_lse,
             out=out,
             sink_ptr=sink_ptr,
-            cu_seqlens_k_padded=cu_seqlens_k_padded,
         )
 
     @staticmethod
