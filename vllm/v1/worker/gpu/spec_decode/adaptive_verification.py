@@ -373,6 +373,9 @@ class AdaptiveVerificationManager:
                         "num_tokens": num_tokens,
                         "num_reqs": num_reqs,
                         "context_len": context_len,
+                        # All-zero inputs route every token to the same
+                        # experts, which prices a large MoE batch too low.
+                        "randomize_inputs": True,
                     }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
