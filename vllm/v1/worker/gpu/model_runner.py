@@ -1967,9 +1967,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc.num_tokens,
                 self.input_buffers,
                 max_query_len=batch_desc.max_query_len,
-                # Profiling and warmup must route the dummy tokens to experts
-                # so MoE memory is measured and MoE kernels are exercised.
-                is_padding=not is_profile,
+                # Profiling and randomized dummy runs must route tokens to
+                # experts so MoE memory and real MoE costs are measured.
+                is_padding=not (is_profile or randomize_inputs),
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
