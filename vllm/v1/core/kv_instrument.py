@@ -74,6 +74,7 @@ def init(kv_cache_config, block_pool, hash_block_size: int) -> None:
     s = _st()
     s.block_pool = block_pool
     s.hash_block_size = hash_block_size
+    s.groups, s.full_gid, s.swa_gid = [], -1, -1
     for gid, g in enumerate(kv_cache_config.kv_cache_groups):
         spec = g.kv_cache_spec
         info = {
