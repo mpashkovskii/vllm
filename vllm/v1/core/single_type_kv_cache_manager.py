@@ -10,6 +10,7 @@ from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core import kv_instrument
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHashList,
@@ -601,7 +602,10 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+        blocks = self.pop_blocks_for_free(request_id)
+        if kv_instrument.ENABLED:
+            kv_instrument.on_finish_free(self.kv_cache_group_id, blocks)
+        self.block_pool.free_blocks(reversed(blocks))
 
     @classmethod
     @abstractmethod
@@ -682,6 +686,8 @@ class SingleTypeKVCacheManager(ABC):
             freed.append(blocks[i])
             blocks[i] = self._null_block
         if freed:
+            if kv_instrument.ENABLED:
+                kv_instrument.on_window_free(self.kv_cache_group_id, freed)
             self.block_pool.free_blocks(freed)
 
     def remove_skipped_blocks(

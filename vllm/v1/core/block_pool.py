@@ -14,6 +14,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
+from vllm.v1.core import kv_instrument
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -260,6 +261,8 @@ class BlockPool:
 
             # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
+            if kv_instrument.ENABLED:
+                kv_instrument.on_cache(kv_cache_group_id, bytes(block_hash))
             if blk.block_hash is not None:
                 # The only valid case where a "new full block" already has a
                 # hash is partial->full promotion of the same cache block.
@@ -763,6 +766,8 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
+        if kv_instrument.ENABLED and block.block_hash is not None:
+            kv_instrument.on_evict(block)
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
@@ -787,6 +792,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+                if kv_instrument.ENABLED:
+                    kv_instrument.on_hit(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -830,6 +837,8 @@ class BlockPool:
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
+                if kv_instrument.ENABLED and block.block_hash is not None:
+                    kv_instrument.on_free_cached(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
@@ -877,6 +886,8 @@ class BlockPool:
             )
             return False
 
+        if kv_instrument.ENABLED:
+            kv_instrument.on_reset()
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()

@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core import kv_instrument
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -475,6 +476,8 @@ class KVCacheCoordinator(ABC):
         """Notify each manager that a new step is starting."""
         for manager in self.single_type_managers:
             manager.new_step_starts()
+        if kv_instrument.ENABLED:
+            kv_instrument.maybe_snapshot()
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
@@ -704,6 +707,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
+        if kv_instrument.ENABLED:
+            kv_instrument.init(kv_cache_config, self.block_pool, hash_block_size)
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
