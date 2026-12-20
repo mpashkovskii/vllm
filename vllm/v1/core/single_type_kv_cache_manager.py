@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Sequence
@@ -46,6 +47,11 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+
+
+# Hold a sliding-window group's cached prompt-end window until the request is
+# freed, and free a hybrid request's blocks tail first across groups.
+_SWA_TAIL_RETENTION = os.environ.get("VLLM_HYBRID_SWA_TAIL_RETENTION", "1") != "0"
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -588,11 +594,18 @@ class SingleTypeKVCacheManager(ABC):
             null blocks (e.g. a sliding-window table's skipped prefix).
 
         """
+        return trim_null_head(self.pop_block_table_for_free(request_id))
+
+    def pop_block_table_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        """Like `pop_blocks_for_free`, but return the whole block table:
+        block ``i`` covers tokens ``[i * block_size, (i + 1) * block_size)``
+        and skipped blocks are null.
+        """
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
-        return trim_null_head(req_blocks)
+        return req_blocks
 
     def free(self, request_id: str) -> None:
         """Free the blocks for the request.
@@ -962,6 +975,13 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # multi-module MTP store-side lag can still reconstruct the window from
         # cached blocks.
         self.extra_retained_tokens = kv_cache_spec.extra_retained_tokens
+        # Cached blocks of the window before the prompt's end that left the
+        # attention window while the request still runs: {request_id: {block
+        # index: block}}. They are the state a later turn resumes from, so they
+        # are held until the request is freed and then released with its other
+        # blocks in position order, instead of entering the LRU queue ahead of
+        # the full-attention prefix they belong to.
+        self._held_tail_blocks: dict[str, dict[int, KVCacheBlock]] = {}
 
     @classmethod
     def _contiguous_blocks_for_hit(
@@ -1155,6 +1175,65 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     mask[j - start_block] = True
 
         return mask
+
+    def _prompt_tail_start_block(self, num_prompt_tokens: int | None) -> int | None:
+        """First block of the window a later request resumes from at the end
+        of this prompt (``replay_boundaries``), with one alignment unit of slack
+        on each side; ``None`` when nothing is held."""
+        if not (_SWA_TAIL_RETENTION and self.enable_caching and num_prompt_tokens):
+            return None
+        need = self._contiguous_blocks_for_hit(
+            self.sliding_window, self.block_size, self.use_eagle
+        )
+        align = max(self.cache_hit_alignment_tokens, self.block_size)
+        start = num_prompt_tokens - (need + 1) * self.block_size - 2 * align
+        return max(start, 0) // self.block_size
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        hold_from = self._prompt_tail_start_block(num_prompt_tokens)
+        if hold_from is None:
+            super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+            return
+        num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
+        if num_skipped_tokens <= 0 or request_id not in self.req_to_blocks:
+            return
+        blocks = self.req_to_blocks[request_id]
+        last_block = min(num_skipped_tokens // self.block_size, len(blocks))
+        freed: list[KVCacheBlock] = []
+        held: dict[int, KVCacheBlock] | None = None
+        for i in range(last_block - 1, -1, -1):
+            block = blocks[i]
+            if block == self._null_block:
+                break
+            blocks[i] = self._null_block
+            if i >= hold_from and block.block_hash is not None:
+                if held is None:
+                    held = self._held_tail_blocks.setdefault(request_id, {})
+                held[i] = block
+            else:
+                freed.append(block)
+        if freed:
+            if kv_instrument.ENABLED:
+                kv_instrument.on_window_free(self.kv_cache_group_id, freed)
+            self.block_pool.free_blocks(freed)
+
+    def pop_block_table_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        held = self._held_tail_blocks.pop(request_id, None)
+        table = super().pop_block_table_for_free(request_id)
+        if held:
+            if len(table) <= max(held):
+                table = table + [self._null_block] * (max(held) + 1 - len(table))
+            for i, block in held.items():
+                assert table[i].is_null
+                table[i] = block
+        return table
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.

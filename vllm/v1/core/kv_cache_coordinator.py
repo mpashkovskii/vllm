@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from operator import itemgetter
 from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv, round_down
@@ -12,9 +13,11 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     eagle_proof_margin,
+    null_head_len,
     partial_hash_hits_enabled,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    _SWA_TAIL_RETENTION,
     CrossAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
@@ -707,8 +710,69 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
+        # Free a request's blocks tail first across groups when every group's
+        # block table is positional (see ``_order_blocks_for_free``).
+        self._free_by_position = _SWA_TAIL_RETENTION and all(
+            type(m).pop_blocks_for_free is SingleTypeKVCacheManager.pop_blocks_for_free
+            for m in self.single_type_managers
+        )
         if kv_instrument.ENABLED:
             kv_instrument.init(kv_cache_config, self.block_pool, hash_block_size)
+
+    def free(self, request_id: str) -> None:
+        if not self._free_by_position:
+            super().free(request_id)
+            return
+        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        if not self._free_by_position:
+            return super().pop_blocks_for_free(request_id)
+        tables = [
+            manager.pop_block_table_for_free(request_id)
+            for manager in self.single_type_managers
+        ]
+        # Callers free the returned list in reverse order.
+        ordered = self._order_blocks_for_free(tables)
+        ordered.reverse()
+        return ordered
+
+    def _order_blocks_for_free(
+        self, tables: list[list[KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        """Evict later token positions first across all groups.
+
+        A hybrid hit needs every group. Evicting one entire group first can
+        lose the whole prefix while other groups still cache its tail.
+        """
+        # Merge into the longest table in slices so we only sort the others.
+        # Keep original indices: a sliding window can have a long null prefix.
+        starts = [null_head_len(table) for table in tables]
+        base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
+        base_table, base_start = tables[base], starts[base]
+        base_size = self.group_block_sizes[base]
+        inserts = [
+            ((i + 1) * self.group_block_sizes[group], table[i])
+            for group, table in enumerate(tables)
+            if group != base
+            for i in range(starts[group], len(table))
+            if not table[i].is_null
+        ]
+        inserts.sort(key=itemgetter(0), reverse=True)
+
+        ordered: list[KVCacheBlock] = []
+        hi = len(base_table)
+        for end, block in inserts:
+            # Emit base blocks ending strictly after this block.
+            lo = max(base_start, end // base_size)
+            if lo < hi:
+                ordered.extend(b for b in reversed(base_table[lo:hi]) if not b.is_null)
+                hi = lo
+            ordered.append(block)
+        ordered.extend(
+            b for b in reversed(base_table[base_start:hi]) if not b.is_null
+        )
+        return ordered
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
